@@ -37,6 +37,9 @@ pub(super) struct ClaudeCheckpoint {
     pub command: String,
     pub config_dir: Option<String>,
     pub epoch: u64,
+    /// `--resume` restores cumulative modelUsage and total_cost_usd across processes.
+    #[serde(default)]
+    usage: CumulativeUsage,
 }
 
 /// RAII temp file for `--system-prompt-file`, removed on drop.
@@ -70,7 +73,7 @@ impl Drop for TempPromptFile {
     }
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct CumulativeUsage {
     input: u64,
     output: u64,
@@ -600,7 +603,7 @@ impl Agent {
             pre_tool_agents: HashMap::new(),
             subagent_tools: HashMap::new(),
             inflight_cancels: HashMap::new(),
-            last_usage: CumulativeUsage::default(),
+            last_usage: checkpoint.map(|c| c.usage).unwrap_or_default(),
             native_tasks: HashSet::new(),
         });
         self.read_claude_window();
@@ -957,7 +960,6 @@ impl Agent {
                     let is_auth_err = classify_auth_error(&result_text);
                     estimate.clear(self.session.as_mut());
 
-                    // Compute incremental usage delta from epoch cumulative snapshot.
                     let totals = extract_usage_totals(&res);
                     let usage_delta = if let Some(rt) = self.claude.as_mut() {
                         let prev = &rt.last_usage;
@@ -1028,6 +1030,7 @@ impl Agent {
                                 command: rt.command.display().to_string(),
                                 config_dir: rt.config_dir.as_ref().map(|p| p.display().to_string()),
                                 epoch: rt.handle.epoch(),
+                                usage: rt.last_usage.clone(),
                             };
                             if let Some(s) = self.session.as_mut()
                                 && let Ok(v) = serde_json::to_value(&ck)
@@ -1515,6 +1518,7 @@ done
                 r#"#!/bin/sh
 LOG="{log}"
 TURN=0
+case " $* " in *' --resume cli-sess-1 '*) TURN=3 ;; esac
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$LOG"
   case "$line" in
@@ -1530,6 +1534,8 @@ while IFS= read -r line; do
         printf '{{"type":"control_request","request_id":"deny_agent","request":{{"subtype":"can_use_tool","tool_name":"Agent","input":{{"subagent_type":"rogue"}}}}}}\n'
         printf '{{"type":"control_request","request_id":"call_read_1","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
         printf '{{"type":"control_request","request_id":"call_read_replay","request":{{"subtype":"mcp_message","server_name":"mu","message":{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"read","arguments":{{"path":"sample.txt"}},"_meta":{{"claudecode/toolUseId":"tu_read_1"}}}}}}}}}}\n'
+      elif [ "$TURN" -eq 4 ]; then
+        printf '{{"type":"result","subtype":"success","total_cost_usd":0.06,"session_id":"cli-sess-1","modelUsage":{{"haiku":{{"inputTokens":32,"outputTokens":18,"cacheCreationInputTokens":7}}}},"result":"resumed"}}\n'
       elif [ "$TURN" -eq 3 ]; then
         printf '{{"type":"result","subtype":"success","is_error":false,"num_turns":3,"total_cost_usd":0.04,"session_id":"cli-sess-1","result":""}}\n'
       else
@@ -1583,6 +1589,21 @@ done
             tree.poll(None, &[(path, false)]);
             assert!((a.costs.cost.total - 0.04).abs() < 1e-9);
             assert!((tree.total() - 0.04).abs() < 1e-9, "parent sees {}", tree.total());
+
+            // A cwd change forces --resume after a result with cost but no token counters.
+            a.cwd = dir.join("moved");
+            std::fs::create_dir(&a.cwd).unwrap();
+            drain(&mut rx);
+            a.turn(Some("after move".into())).await;
+            assert!((a.costs.cost.total - 0.06).abs() < 1e-9, "session total: {}", a.costs.cost.total);
+            let lines: Vec<_> = drain(&mut rx)
+                .into_iter()
+                .filter_map(|ev| match ev {
+                    AgentEvent::UsageLine { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
+            assert!(lines.iter().any(|line| line.ends_with("12 tok · $0.02 this turn")), "{lines:?}");
 
             let log = std::fs::read_to_string(&log_file).expect("read log");
             assert!(log.contains(r#""request_id":"deny_bash""#) && log.contains(r#""behavior":"deny""#));
