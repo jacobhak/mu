@@ -4,6 +4,27 @@ import XCTest
 
 @MainActor
 final class PresentedArtifactsUnitTests: SampleUnitTestCase {
+    func testMarkdownDocumentArtifactRendersMarkdown() throws {
+        let source = "# Caches\n\nStage 9 asks for\nruntime resolution.\n\n- **A cache cannot start itself.** See\n  `schedule.rs`.\n- Next\n"
+        let viewer = ArtifactViewController(content: ArtifactContent(
+            kind: .document, name: "plan.md", mimeType: "text/markdown", text: source, image: nil))
+        viewer.loadViewIfNeeded()
+        XCTAssertNotNil(findView(id: "artifactMarkdown", in: viewer.view))
+        XCTAssertNil(findView(id: "artifactText", in: viewer.view))
+        let shown = allViews(in: viewer.view).compactMap { ($0 as? UITextView)?.text }.joined(separator: "\n")
+        XCTAssertTrue(shown.contains("Caches"), shown)
+        XCTAssertTrue(shown.contains("Stage 9 asks for runtime resolution."), "soft line breaks join: \(shown)")
+        XCTAssertTrue(shown.contains("A cache cannot start itself. See schedule.rs.\n"), "a list item continues on its indented line: \(shown)")
+        for marker in ["# Caches", "**", "`schedule.rs`"] { XCTAssertFalse(shown.contains(marker), "\(marker) in \(shown)") }
+    }
+
+    func testPlainDocumentArtifactStaysVerbatim() throws {
+        let viewer = ArtifactViewController(content: ArtifactContent(
+            kind: .document, name: "log.txt", mimeType: "text/plain", text: "# not a heading", image: nil))
+        viewer.loadViewIfNeeded()
+        XCTAssertEqual((findView(id: "artifactText", in: viewer.view) as? UITextView)?.text, "# not a heading")
+    }
+
     func testPresentedArtifactsAndNativeChartsStayVisibleOnReplay() throws {
         let (_, pane) = try openSampleAgent("release-docs")
         let table = try XCTUnwrap(findView(id: "transcript", in: pane.view) as? UITableView)

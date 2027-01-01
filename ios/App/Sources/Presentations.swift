@@ -3,6 +3,33 @@ import UIKit
 struct PresentedImageAccess {
     var thumbnail: (String, @escaping (UIImage?) -> Void) -> Void
     var open: (PresentedPicture, UIViewController?) -> Void
+
+    /// For markdown with no stored figures.
+    static let none = PresentedImageAccess(thumbnail: { _, done in done(nil) }, open: { _, _ in })
+}
+
+/// A scrolling reader for a report body at the readable width, filling `view`'s safe area.
+func layoutReportReader(_ body: UIView, in scroll: UIScrollView, of view: UIView) {
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    scroll.alwaysBounceVertical = true
+    view.addSubview(scroll)
+    body.translatesAutoresizingMaskIntoConstraints = false
+    scroll.addSubview(body)
+    let fill = body.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
+    fill.priority = UILayoutPriority(999)
+    NSLayoutConstraint.activate([
+        scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+        scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+        scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+        scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+        scroll.contentLayoutGuide.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+        body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
+        body.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16),
+        body.centerXAnchor.constraint(equalTo: scroll.contentLayoutGuide.centerXAnchor),
+        body.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
+        body.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
+        fill,
+    ])
 }
 
 private func presentationLabel(_ text: String, style: UIFont.TextStyle, color: UIColor = .themeLabel) -> UILabel {
@@ -231,7 +258,7 @@ private final class PresentationGallery: UIStackView, UIScrollViewDelegate {
     }
 }
 
-private final class PresentedReportBody: UIStackView {
+final class PresentedReportBody: UIStackView {
     private var images: [PresentedImageButton] = []
 
     init(_ parts: [ReportPart], preview: Bool, access: PresentedImageAccess, owner: UIViewController? = nil) {
@@ -407,29 +434,10 @@ final class PresentedReportViewController: UIViewController, UIScrollViewDelegat
         })
         navigationItem.rightBarButtonItem?.accessibilityIdentifier = "closePresentedReport"
         scroll.accessibilityIdentifier = "presentedReportReader"
-        scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.delegate = self
-        scroll.alwaysBounceVertical = true
-        view.addSubview(scroll)
         let body = PresentedReportBody(parts, preview: false, access: access, owner: self)
-        body.translatesAutoresizingMaskIntoConstraints = false
         self.body = body
-        scroll.addSubview(body)
-        let fill = body.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor, constant: -32)
-        fill.priority = UILayoutPriority(999)
-        NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
-            scroll.contentLayoutGuide.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
-            body.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
-            body.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16),
-            body.centerXAnchor.constraint(equalTo: scroll.contentLayoutGuide.centerXAnchor),
-            body.widthAnchor.constraint(lessThanOrEqualTo: scroll.frameLayoutGuide.widthAnchor, constant: -32),
-            body.widthAnchor.constraint(lessThanOrEqualToConstant: TranscriptLayout.maxWidth),
-            fill,
-        ])
+        layoutReportReader(body, in: scroll, of: view)
     }
 
     override func viewDidLayoutSubviews() {

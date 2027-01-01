@@ -254,8 +254,17 @@ enum Markdown {
                 flushParagraph()
             } else if heading(trimmed) != nil || listItem(trimmed) != nil || trimmed.hasPrefix(">") {
                 flushParagraph()
+                var line = raw
+                // A list item's wrapped lines continue it until a blank line or another block starts.
+                while listItem(trimmed) != nil, i + 1 < lines.count {
+                    let next = lines[i + 1].trimmingCharacters(in: .whitespaces)
+                    guard !next.isEmpty, listItem(next) == nil, heading(next) == nil, !next.hasPrefix(">"),
+                          !next.hasPrefix("|"), fence(next) == nil else { break }
+                    line += " " + next
+                    i += 1
+                }
                 let nextBlank = i + 1 >= lines.count || lines[i + 1].trimmingCharacters(in: .whitespaces).isEmpty
-                out.append(block(raw, ink: ink, last: nextBlank))
+                out.append(block(line, ink: ink, last: nextBlank))
             } else if let found = table(lines, at: i, ink: ink) {
                 flushText()
                 parts.append(.table(found.rows))

@@ -39,11 +39,15 @@ struct SavedTranscript {
     }
 }
 
-/// Session state kept in memory while switching panes.
+/// Session state kept while switching panes. Unsent text and images also go to the archive, to survive a relaunch.
 final class DraftStore {
+    private let archive: DraftArchive
     private var texts: [SessionKey: ComposerDraft] = [:]
+    private var images: [SessionKey: [Attachment]] = [:]
     private var anchors: [SessionKey: ReadingAnchor] = [:]
     private var transcripts: [(key: SessionKey, value: SavedTranscript)] = []
+
+    init(archive: DraftArchive = .shared) { self.archive = archive }
 
     func takeTranscript(_ key: SessionKey) -> SavedTranscript? {
         guard let index = transcripts.firstIndex(where: { $0.key == key }) else { return nil }
@@ -59,12 +63,26 @@ final class DraftStore {
     /// Where the stored conversation of a session opened for reading is on the host; cleared once an agent runs it.
     var cold: [SessionKey: String] = [:]
     var recovered: [SessionKey: [RestoredDraft]] = [:]
-    var attachments: [SessionKey: [Attachment]] = [:]
 
-    subscript(key: SessionKey) -> ComposerDraft {
-        get { texts[key] ?? ComposerDraft() }
-        set { texts[key] = newValue.text.isEmpty ? nil : newValue }
+    func text(_ key: SessionKey) -> ComposerDraft {
+        (archive.persists(key) ? archive.text(key) : texts[key]) ?? ComposerDraft()
     }
+
+    func attachments(_ key: SessionKey) -> [Attachment] {
+        (archive.persists(key) ? archive.attachments(key) : images[key]) ?? []
+    }
+
+    func save(_ key: SessionKey, text: ComposerDraft, attachments: [Attachment]) {
+        if archive.persists(key) {
+            archive.set(text: text, attachments: attachments, for: key)
+        } else {
+            texts[key] = text.text.isEmpty ? nil : text
+            images[key] = attachments.isEmpty ? nil : attachments
+        }
+    }
+
+    /// Waits until unsent drafts are on disk, before the app may be terminated.
+    func flush() { archive.flush() }
 
     func reading(_ key: SessionKey) -> ReadingAnchor? { anchors[key] }
 

@@ -161,4 +161,38 @@ final class RealHostUITests: XCTestCase {
         XCTAssertEqual(timing.count, 1)
         shot("model-journey-timing")
     }
+
+    func testUnsentDraftSurvivesTheAppBeingKilled() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        guard let host = env["MU_REAL_HOST"], let agent = host.split(separator: " ").last else {
+            throw XCTSkip("Run with ios/scripts/real-host-uitest.sh")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["MU_REAL_HOST"] = host
+        app.launchEnvironment["MU_SIM_IDENTITY"] = try XCTUnwrap(env["MU_SIM_IDENTITY"])
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+        app.launchArguments = ["-MuPersistDrafts"]
+        let input = app.textViews["input"]
+        func open() {
+            app.launch()
+            app.buttons["connect"].tap()
+            let row = app.cells["agent-\(agent)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 30), "The host's agent was not listed")
+            XCTAssertTrue(row.wait(for: \.isHittable, toEqual: true, timeout: 10))
+            row.tap()
+            if !input.waitForExistence(timeout: 8) && row.exists && row.isHittable { row.tap() }
+            XCTAssertTrue(input.waitForExistence(timeout: 20))
+        }
+        let draft = "Half-written follow-up about the rollout"
+        open()
+        input.tap()
+        input.typeText(draft)
+        // Killed without a chance to background, as when the system ends a suspended app.
+        app.terminate()
+        open()
+        let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", draft), object: input)
+        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 10), .completed, "Draft after relaunch: \(input.value ?? "nil")")
+        shot("draft-after-relaunch")
+    }
 }

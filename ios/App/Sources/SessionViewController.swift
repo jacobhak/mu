@@ -150,7 +150,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var observers: [NSObjectProtocol] = []
 
     private var attachments: [Attachment] = [] {
-        didSet { updateSendButtons() }
+        didSet { updateSendButtons(); saveDraft() }
     }
     private var history: [ComposerDraft] = []
     private var historyIndex: Int?
@@ -275,7 +275,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     private var draftKey: SessionKey { SessionKey(scope: model.key.scope, id: liveAgent.id) }
     private var restoredThrough: UInt64 = 0
     private var openingRestoredDraft = false
-    private func saveDraft() { drafts[draftKey] = input.draft; drafts.attachments[draftKey] = attachments }
+    private func saveDraft() { drafts.save(draftKey, text: input.draft, attachments: attachments) }
     private let reading: ReadingAnchor?
     private let saveReading: (ReadingAnchor) -> Void
     private var restoredReading = false
@@ -299,8 +299,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         self.smoke = smoke
         super.init(nibName: nil, bundle: nil)
         title = agent.title.isEmpty ? agent.id : agent.title
-        input.draft = drafts[model.key]
-        attachments = drafts.attachments[model.key] ?? []
+        input.draft = drafts.text(model.key)
+        attachments = drafts.attachments(model.key)
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -1129,6 +1129,8 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
     /// The agent detaches while the app is away; what is on screen and the unsent text stay. A secret being
     /// typed does not: it is cleared here.
     private func backgrounded() {
+        saveDraft()
+        drafts.flush()
         // A stored conversation has no connection to drop.
         guard !detached, !suspended, snap?.cold != true, navigationController != nil else { return }
         clearSecret()
@@ -1289,8 +1291,7 @@ final class SessionViewController: UIViewController, UITableViewDataSource, UITe
         if !s.sessionId.isEmpty, s.sessionId != attachID {
             attachedID = s.sessionId
             sessionRow = nil
-            drafts[previousKey] = ComposerDraft()
-            drafts.attachments[previousKey] = nil
+            drafts.save(previousKey, text: ComposerDraft(), attachments: [])
             let recovered = drafts.recovered.removeValue(forKey: previousKey) ?? []
             drafts.recovered[draftKey, default: []].append(contentsOf: recovered)
             saveDraft()

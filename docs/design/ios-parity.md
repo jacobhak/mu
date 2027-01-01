@@ -28,7 +28,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | Run ad-hoc host shell commands (!cmd / !!cmd) | Supported (bridge tests) | Typed single-line `!cmd` includes shell output; `!!cmd` leaves it out. Pasted commands are messages. |
 | Choose handoff model and see context impact in plan review | Deferred | Plan review sends `model: None` and omits the handoff model picker and context-fill warning. |
 | Choose per-role models when entering plan mode | Deferred | Entering plan mode does not offer per-role model overrides (`entry_models`). |
-| Persist unsent drafts and prompt history across restarts | Deferred | Unsent drafts, attachments and prompt history stay in memory and do not survive app termination. |
+| Persist unsent drafts and prompt history across restarts | Deferred | Unsent drafts and attachments survive app termination; prompt history stays in memory and does not. |
 
 ## Transcript & Inspection
 
