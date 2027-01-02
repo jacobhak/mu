@@ -97,6 +97,27 @@ final class ReviewFeedbackUnitTests: SampleUnitTestCase {
         XCTAssertNil(findView(id: "inspectionFileLoading"))
     }
 
+    func testLinkedPRsWithMatchingNumbersKeepTheirRepositoriesWhenResized() throws {
+        let badges = PrBadges()
+        let row = PullRequestChip(badges: badges)
+        let links = ["acme/api", "acme/web"].map { repo in
+            PrLinkRow(repo: repo, number: 42, url: "https://github.com/\(repo)/pull/42")
+        }
+        row.update(links: links, running: false, client: nil, scope: "sample")
+        row.frame = CGRect(origin: .zero, size: row.intrinsicContentSize)
+        row.layoutIfNeeded()
+        let buttons = row.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }.sorted { $0.frame.minX < $1.frame.minX }
+        XCTAssertEqual(buttons.compactMap { $0.configuration?.title }, ["acme/api#42", "acme/web#42"])
+        XCTAssertEqual(badges.visibleLinks, Array(links.reversed()))
+
+        row.frame.size.width = 90
+        row.layoutIfNeeded()
+        let overflow = try XCTUnwrap(findButton(id: "sessionPrOverflow", in: row))
+        XCTAssertFalse(overflow.isHidden)
+        XCTAssertEqual(overflow.menu?.children.map(\.title), ["acme/web#42", "acme/api#42"])
+        XCTAssertTrue(badges.visibleLinks.isEmpty)
+    }
+
     func testPullRequestDescriptionRendersMarkdown() throws {
         let (_, pane) = try openSampleAgent("orders-pagination")
         var chip: UIButton?

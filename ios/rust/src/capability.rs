@@ -328,7 +328,7 @@ fn mobile_status(cap: Capability) -> MobileStatus {
         },
         Capability::PullRequestLinkedInSession => Supported {
             proof: Proof::Rust(rust_tests![crate::demo::tests::sample_links_the_same_pull_requests_in_the_live_list_and_session]),
-            note: "Tap the linked GitHub PR number by the session status; touch and hold for other links, if any.",
+            note: "Tap a linked GitHub PR number above the composer or **+N** for more links.",
         },
         Capability::PullRequestMergeAndStack => Supported {
             proof: Proof::Rust(rust_tests![
