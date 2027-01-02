@@ -1,12 +1,9 @@
 use super::*;
 
 impl Agent {
-    pub(super) fn apply_title(&mut self, sid: &str, t: String) {
-        if self.session_id() != sid || self.title.text.is_some() {
-            return;
-        }
+    pub(super) fn apply_title(&mut self, t: String, source: TitleSource) {
         if let Some(s) = self.session.as_mut() {
-            s.set_title(&t, TitleSource::Auto);
+            s.set_title(&t, source);
         }
         self.title.text = Some(t);
         self.emit_status();

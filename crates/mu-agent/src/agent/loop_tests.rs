@@ -1216,10 +1216,11 @@ fn name_session_sets_the_live_title_and_persists_it() {
 }
 
 #[test]
-fn name_session_does_not_replace_an_existing_title() {
+fn name_session_can_rename_a_user_titled_session() {
     run(async {
         let title = "My investigation";
-        let (mut a, _rx) = agent(name_session_script("Replacement title"));
+        let replacement = "Fix flaky session tests";
+        let (mut a, _rx) = agent(name_session_script(replacement));
         assert!(a.ensure_session().await);
         let session = a.session.as_mut().unwrap();
         session.set_title(title, TitleSource::User);
@@ -1229,10 +1230,11 @@ fn name_session_does_not_replace_an_existing_title() {
         assert!(a.load_session(&path).await);
         assert_eq!(a.snapshot().title.as_deref(), Some(title));
 
-        a.turn(Some("Investigate the flaky tests".into())).await;
-        assert_eq!(a.snapshot().title.as_deref(), Some(title));
+        a.turn(Some(format!("Rename this session to {replacement}").into())).await;
+        assert!(!results(&a)[0].0);
+        assert_eq!(a.snapshot().title.as_deref(), Some(replacement));
         let loaded = mu_session::session::format::load(&path).unwrap();
-        assert_eq!(loaded.title.as_deref(), Some(title));
+        assert_eq!(loaded.title.as_deref(), Some(replacement));
     });
 }
 

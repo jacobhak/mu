@@ -793,7 +793,9 @@ impl Agent {
                     continue;
                 }
                 Some((sid, t)) = title_rx.recv() => {
-                    self.apply_title(&sid, t);
+                    if self.session_id() == sid && self.title.text.is_none() {
+                        self.apply_title(t, TitleSource::Auto);
+                    }
                     continue;
                 }
                 Some(()) = recv_opt(&mut wake_rx) => {
@@ -973,11 +975,7 @@ impl Agent {
             }
             Command::Rename(t) => {
                 self.ensure_session().await;
-                if let Some(s) = self.session.as_mut() {
-                    s.set_title(&t, TitleSource::User);
-                }
-                self.title.text = Some(t);
-                self.emit_status();
+                self.apply_title(t, TitleSource::User);
             }
             Command::Bash { cmd, include } => {
                 if self.begin_work().await {
