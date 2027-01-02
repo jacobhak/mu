@@ -669,11 +669,7 @@ impl Agent {
                 && !out.is_error
                 && let Some(title) = d["title"].as_str()
             {
-                if self.title.text.is_some() {
-                    out = ToolOutput::err("Session already has a title.");
-                } else {
-                    self.apply_title(&self.session_id(), title.to_owned());
-                }
+                self.apply_title(title.to_owned(), TitleSource::Auto);
             }
             if let Some(name) = d["enterMode"].as_str()
                 && !out.is_error

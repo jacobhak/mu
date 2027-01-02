@@ -500,7 +500,7 @@ pub static BUILTINS: &[Builtin] = &[
         def: Some(|| {
             tool_def(
                 "name_session",
-                "Name an untitled top-level session. Call alongside your first action, without delaying the user's task. Use 3–6 concrete words, at most 48 characters, and never include secrets.",
+                "Name an untitled top-level session alongside your first action. Rename an existing session only when the task changes or the user asks. Use 3–6 concrete words, at most 48 characters, and never include secrets.",
                 json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}),
             )
         }),
