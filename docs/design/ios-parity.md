@@ -97,7 +97,7 @@ For the low-level desktop action registry inventory, see [ios-actions.md](ios-ac
 | --- | --- | --- |
 | List pull requests and inspect checks, reviews, threads, commits and diffs | Supported (bridge tests) | On wire 48 or later, browse PR feeds and search, and inspect checks, reviews, threads, commits and whole-PR diffs. |
 | Comment on PR conversations/diff lines, reply/resolve threads and submit reviews | Supported (bridge tests) | On wire 48 or later, comment on conversations or diff lines, reply to or resolve threads, and submit reviews with host confirmation. |
-| See and open the branch's linked PR directly from a session | Supported (bridge tests) | Tap the linked GitHub PR number by the session status; touch and hold for other links, if any. |
+| See and open the branch's linked PR directly from a session | Supported (bridge tests) | Tap a linked GitHub PR number above the composer or **+N** for more links. |
 | Merge, auto-merge, update branch, or stack-merge/rebase PRs | Supported (bridge tests) | On wire 49 or later, merge or enqueue, manage auto-merge and branches, merge stacks bottom first, or ask the session's agent to rebase a stack. |
 | Close/reopen, toggle draft/ready and edit PR title or body | Supported (bridge tests) | On wire 49 or later, close or reopen, convert to draft or mark ready, and edit the title and description when permitted. |
 | Edit or delete posted PR comments | Supported (bridge tests) | On wire 49 or later, edit or delete eligible conversation comments and your pending line comments. |

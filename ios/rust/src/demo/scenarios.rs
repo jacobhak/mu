@@ -594,13 +594,18 @@ impl Session {
     }
 
     fn pr_links(&self) -> Vec<PrLink> {
-        let (number, linked_at) = match self.id.as_str() {
-            "orders-pagination" => (318, "2026-12-18T09:12:00.000Z"),
-            "release-docs" => (305, "2026-12-17T14:00:00.000Z"),
-            _ => return Vec::new(),
+        let link = |number, source, linked_at: &str| {
+            let target = PrTarget { host: "github.com".into(), owner: "acme".into(), name: "orders".into(), number };
+            target.link(source, linked_at.into())
         };
-        let target = PrTarget { host: "github.com".into(), owner: "acme".into(), name: "orders".into(), number };
-        vec![target.link(LinkSource::Created, linked_at.into())]
+        match self.id.as_str() {
+            "orders-pagination" => vec![link(318, LinkSource::Created, "2026-12-18T09:12:00.000Z")],
+            "release-docs" => vec![
+                link(318, LinkSource::Tool, "2026-12-18T10:00:00.000Z"),
+                link(305, LinkSource::Created, "2026-12-19T14:00:00.000Z"),
+            ],
+            _ => Vec::new(),
+        }
     }
 
     fn status(&self, files: &Files) -> StatusSnapshot {

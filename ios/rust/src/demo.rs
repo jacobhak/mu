@@ -486,14 +486,13 @@ mod tests {
         let root = MobileClient::sample_workspace().unwrap();
         let list = root.agent_overview().unwrap().agents;
         assert!(root.workspace_agents().unwrap().iter().all(|a| a.pr_links.is_empty()));
-        for (id, number) in [("orders-pagination", 318), ("release-docs", 305)] {
+        for (id, numbers) in [("orders-pagination", &[318][..]), ("release-docs", &[318, 305][..])] {
             let agent = list.iter().find(|a| a.id == id).unwrap();
             let session = root.session_client().unwrap();
             session.attach(id.into(), false).unwrap();
             let snapshot = until(&session, |s| s.ready && !s.pr_links.is_empty());
             assert_eq!(agent.pr_links, snapshot.pr_links);
-            assert_eq!(agent.pr_links.len(), 1);
-            assert_eq!(agent.pr_links[0].number, number);
+            assert_eq!(agent.pr_links.iter().map(|link| link.number).collect::<Vec<_>>().as_slice(), numbers);
         }
     }
 

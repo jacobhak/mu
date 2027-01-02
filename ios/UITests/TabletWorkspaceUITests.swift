@@ -31,13 +31,27 @@ final class TabletWorkspaceUITests: XCTestCase {
         shot("agents")
         docs.tap()
         expectStatus("running")
+        let olderChip = app.buttons["sessionPrChip-318"]
+        XCTAssertTrue(olderChip.wait(for: \.isHittable, toEqual: true, timeout: 5))
         shot("conversation")
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
         app.activate()
         expectStatus("passing")
+        XCTAssertEqual(olderChip.label, "Pull request 318, checks failing")
         shot("conversation-updated")
-        app.textViews["input"].tap()
+
+        olderChip.tap()
+        let detail = app.tables["pullRequestDetail"]
+        let body = detail.cells["prBody"].textViews.firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 10), detail.debugDescription)
+        XCTAssertTrue((body.value as? String)?.contains("Cursor paging") == true, body.debugDescription)
+        shot("conversation-pr-detail")
+        app.buttons["prDone"].tap()
+
+        let input = app.textViews["input"]
+        XCTAssertTrue(input.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         shot("conversation-keyboard")
     }
@@ -141,5 +155,36 @@ final class TabletWorkspaceUITests: XCTestCase {
         input.tap()
         XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
         shot("tokyo-night-keyboard")
+    }
+}
+
+final class ComposerPullRequestOverflowUITests: XCTestCase {
+    func testOldestPullRequestAppearsInOverflow() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .phone, "Requires a phone-width composer")
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchEnvironment["MU_DEMO_PACE_MS"] = "0"
+        app.launchEnvironment["MU_DISABLE_ANIMATIONS"] = "1"
+        app.launchArguments = ["-MuSampleAgent", "release-docs", "-MuSampleExtraPRs", "YES"]
+        app.launch()
+
+        let newest = app.buttons["sessionPrChip"]
+        let overflow = app.buttons["sessionPrOverflow"]
+        XCTAssertTrue(newest.wait(for: \.isHittable, toEqual: true, timeout: 10), app.debugDescription)
+        XCTAssertTrue(overflow.wait(for: \.isHittable, toEqual: true, timeout: 5), app.debugDescription)
+        shot("conversation-pr-overflow")
+
+        app.textViews["input"].tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        shot("conversation-pr-overflow-keyboard")
+        overflow.tap()
+        let oldest = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "acme/orders#318")).firstMatch
+        XCTAssertTrue(oldest.waitForExistence(timeout: 5), app.debugDescription)
+        shot("conversation-pr-overflow-menu")
+        oldest.tap()
+        let body = app.tables["pullRequestDetail"].cells["prBody"].textViews.firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue((body.value as? String)?.contains("Cursor paging") == true, body.debugDescription)
+        shot("conversation-pr-overflow-detail")
     }
 }

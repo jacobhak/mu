@@ -533,7 +533,8 @@ final class AgentsViewController: ThemedTableViewController, UISearchResultsUpda
             prBadges.update([], started: now, replacingList: true)
             return
         }
-        SettingsHost(client: client, scope: scope).load({ try $0.githubPullRequestSummaries(links: links) }) {
+        let requested = links + prBadges.visibleLinks
+        SettingsHost(client: client, scope: scope).load({ try $0.githubPullRequestSummaries(links: requested) }) {
             [weak self] result in
             guard let self, request == prRequest, case .success(let rows) = result else { return }
             prBadges.update(rows, started: now, replacingList: true)

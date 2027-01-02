@@ -76,7 +76,7 @@ Open the gear on the agent list, or **Settings** from a conversation's **⋯** m
 
 ## Review pull requests
 
-Open **Settings > Pull Requests**, or tap the linked PR number beside a conversation's status to open its detail sheet. If the session has several links, touch and hold the number to find the others. The host finds its GitHub token (`GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`) and never sends it to the app.
+Open **Settings > Pull Requests**, or tap a linked PR number above the composer to open its detail sheet. Tap **+N** for links that don't fit. The host finds its GitHub token (`GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`) and never sends it to the app.
 
 - **Browse and review (wire 48 or later).** Choose **Review requested**, **Mine** or **This repository** (from a session in a GitHub repository), or search with GitHub's query syntax. Each page shows up to 30 pull requests. PR detail shows checks, reviews, conversation, review threads, commits and **Files changed**. A diff line comment joins your pending review. Tap **Submit review** and choose **Approve**, **Request changes** (with a note) or **Comment** (with a note or pending comments). On your own PR, only **Comment** is available. You can also add a conversation comment or reply to, resolve or reopen a thread.
 - **Read the diff.** Filter the file list by name. Open a file to use **Find in diff** across the loaded files or jump to the previous or next inline review thread. In **Diff options**, use **Wrap lines**, **Hide whitespace** or **Side by side** (regular width, at least 700 pt). Long-press a line for **Copy line**. The host limits patch text to 200 KiB per file and 2 MiB per response; the app marks cut-short diffs.
