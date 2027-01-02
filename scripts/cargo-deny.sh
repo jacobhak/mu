@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# cargo-deny over the dependency tree: licenses, duplicate-version bans and sources (the git-pinned oh-my-pi
-# crates are the only git source). Advisories are left out: they change without a commit. A missing
+# cargo-deny over the dependency tree: licenses, duplicate-version bans and sources.
+# Advisories are left out: they change without a commit. A missing
 # cargo-deny is skipped with a note; MU_REQUIRE_CARGO_DENY=1 makes it a failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."

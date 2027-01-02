@@ -17,6 +17,7 @@ const COMPAT_KEYS = [
   "supportsMultipleSystemMessages",
   "supportsUsageInStreaming",
   "reasoningContentField",
+  "replayReasoningContent",
   "requiresReasoningContentForToolCalls",
   "requiresReasoningContentForAllAssistantTurns",
   "reasoningDisableMode",

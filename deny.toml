@@ -33,4 +33,4 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/can1357/oh-my-pi"]
+allow-git = ["https://github.com/can1357/oh-my-pi", "https://github.com/stencil-hq/tern"]

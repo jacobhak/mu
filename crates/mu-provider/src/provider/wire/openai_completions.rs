@@ -200,8 +200,8 @@ fn flush_images(out: &mut Vec<Value>, pending: &mut Vec<Value>) {
     out.push(json!({"role":"user","content":parts}));
 }
 
-/// An assistant turn. Reasoning goes back under the field it streamed in (or the compat field),
-/// and only where the model requires it: on every turn, or on turns that call tools. Thinking from
+/// An assistant turn. Models that request reasoning replay get the field it streamed in (or the
+/// compat field). Only models that require the field get a fallback when it is absent. Thinking from
 /// another model is demoted to text in a `<think>` block (omp's demotion for the open-weight
 /// dialects Baseten serves). Tool-call ids stay verbatim on the same model and are normalised
 /// otherwise; `ids` records them for the results that follow.
@@ -265,7 +265,7 @@ fn assistant(
         })
         .unwrap_or(configured);
     let mut reasoning: Option<(&str, String)> = None;
-    if !thinking.is_empty() && (tool_path || all_turns || zai) {
+    if !thinking.is_empty() && (compat.replay_reasoning_content || tool_path || all_turns || zai) {
         reasoning = Some((field, thinking.join("\n")));
     }
     // No reasoning captured where the model needs the field: a placeholder or the fallback (omp's
@@ -872,7 +872,7 @@ mod tests {
             ),
             tool_result("call|x 1", "contents"),
             Message::user("next"),
-            // No reasoning captured on a tool turn: Kimi still needs the field, as a placeholder.
+            // Baseten Kimi replays captured reasoning but needs no filler on a bare tool call.
             own(
                 &m,
                 vec![Block::ToolCall { id: "call_2".into(), name: "grep".into(), arguments: json!({"pattern":"fn"}) }],
@@ -891,14 +891,36 @@ mod tests {
                  "reasoning_content":"plan A"},
                 {"role":"tool","tool_call_id":"call|x 1","content":"contents"},
                 {"role":"user","content":[{"type":"text","text":"next"}]},
-                // Kimi wants non-empty content and reasoning on tool turns.
-                {"role":"assistant","content":".",
-                 "tool_calls":[{"id":"call_2","type":"function","function":{"name":"grep","arguments":"{\"pattern\":\"fn\"}"}}],
-                 "reasoning_content":"."},
+                {"role":"assistant","content":"",
+                 "tool_calls":[{"id":"call_2","type":"function","function":{"name":"grep","arguments":"{\"pattern\":\"fn\"}"}}]},
                 {"role":"tool","tool_call_id":"call_2","content":"none"},
                 {"role":"user","content":[{"type":"text","text":"done"}]},
             ])
         );
+    }
+
+    #[test]
+    fn required_tool_fields_get_placeholders_for_missing_or_foreign_reasoning() {
+        let m = custom(
+            r#"base_url = "https://x.test/v1"
+            [models.strict.compat]
+            thinkingFormat = "openai"
+            requiresReasoningContentForToolCalls = true
+            requiresAssistantContentForToolCalls = true"#,
+            "strict",
+        );
+        let msgs = [
+            Message::user("q"),
+            own(&m, vec![Block::ToolCall { id: "a".into(), name: "read".into(), arguments: json!({}) }]),
+            tool_result("a", "r"),
+            foreign("anthropic-messages", "anthropic", "claude", "b"),
+            tool_result("b", "r"),
+        ];
+        let b = body(&request(&m, Thinking::High, &[], &msgs));
+        assert_eq!(b["messages"][2]["content"], ".");
+        assert_eq!(b["messages"][2]["reasoning_content"], ".");
+        assert_eq!(b["messages"][4]["content"], "<think>\nsecret plan\n</think>\nok");
+        assert_eq!(b["messages"][4]["reasoning_content"], ".");
     }
 
     #[test]
@@ -948,18 +970,18 @@ mod tests {
             ),
             tool_result("d4", "r"),
         ];
-        // Another model's thinking is text, with Kimi's placeholder; its own replays as reasoning.
+        // Another model's thinking is text; Kimi's own replays as reasoning.
         // Only the same api, provider and model keep ids verbatim.
         assert_eq!(
             body(&request(&m, Thinking::High, &[], &msgs))["messages"],
             json!([
                 {"role":"system","content":"Be brief."},
                 {"role":"user","content":[{"type":"text","text":"q"}]},
-                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"a1","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"."},
+                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"a1","type":"function","function":{"name":"read","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"a1","content":"r"},
-                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"b_2","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"."},
+                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"b_2","type":"function","function":{"name":"read","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"b_2","content":"r"},
-                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"c_3","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"."},
+                {"role":"assistant","content":"<think>\nsecret plan\n</think>\nok","tool_calls":[{"id":"c_3","type":"function","function":{"name":"read","arguments":"{}"}}]},
                 {"role":"tool","tool_call_id":"c_3","content":"r"},
                 {"role":"assistant","content":"ok","tool_calls":[{"id":"d4","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"secret plan"},
                 {"role":"tool","tool_call_id":"d4","content":"r"},

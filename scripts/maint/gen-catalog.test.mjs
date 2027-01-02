@@ -47,5 +47,6 @@ test("keeps the resolved replay flags of Completions rows", () => {
     allowsSyntheticReasoningContentForToolCalls: false,
     requiresAssistantContentForToolCalls: true,
     syntheticReasoningContentFallback: " ",
+    replayReasoningContent: true,
   });
 });

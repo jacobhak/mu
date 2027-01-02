@@ -194,6 +194,8 @@ pub struct CompletionsCompat {
     pub supports_multiple_system_messages: bool,
     pub supports_usage_in_streaming: bool,
     pub reasoning_content_field: Option<String>,
+    /// Replay captured reasoning without requiring a placeholder when it is absent.
+    pub replay_reasoning_content: bool,
     pub requires_reasoning_content_for_tool_calls: bool,
     pub requires_reasoning_content_for_all_assistant_turns: bool,
     pub requires_assistant_content_for_tool_calls: bool,
@@ -220,6 +222,7 @@ impl Default for CompletionsCompat {
             supports_multiple_system_messages: true,
             supports_usage_in_streaming: true,
             reasoning_content_field: None,
+            replay_reasoning_content: false,
             requires_reasoning_content_for_tool_calls: false,
             requires_reasoning_content_for_all_assistant_turns: false,
             requires_assistant_content_for_tool_calls: false,

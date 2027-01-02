@@ -328,6 +328,7 @@ pub fn spec(provider: &str, d: &Discovered, default_window: u32, default_max: u3
     let mut compat =
         super::catalog::rows(provider).iter().find_map(|r| r.compat.clone()).unwrap_or_else(CompletionsCompat::default);
     compat.reasoning_content_field = None;
+    compat.replay_reasoning_content = false;
     compat.requires_reasoning_content_for_tool_calls = false;
     compat.requires_reasoning_content_for_all_assistant_turns = false;
     compat.reasoning_disable_mode = None;
@@ -404,6 +405,7 @@ mod tests {
         assert_eq!((s.wire_id.as_str(), s.id.as_str()), ("acme/Chat-1", "baseten/acme/Chat-1"));
         let c = s.compat.unwrap();
         assert!(!c.requires_reasoning_content_for_tool_calls && c.reasoning_content_field.is_none());
+        assert!(!c.replay_reasoning_content);
         assert_eq!(c.max_tokens_field, "max_completion_tokens", "the provider's usual field, from the snapshot");
         assert!(!s.images);
     }
@@ -451,7 +453,8 @@ mod refresh_tests {
             )
             .unwrap();
             assert_eq!((k.context_window, k.thinking.mode), (999_000, ThinkingMode::Effort));
-            assert!(k.compat.unwrap().requires_reasoning_content_for_tool_calls);
+            assert!(k.compat.as_ref().unwrap().replay_reasoning_content);
+            assert_eq!(k.compat, super::super::catalog::row("baseten", &k.wire_id).unwrap().compat);
             // Priced from the listing.
             let u = mu_base::message::Usage { input: 1_000_000, output: 1_000_000, ..Default::default() };
             let c = crate::model::pricing::cost("baseten/acme/Chat-9", &u).unwrap();

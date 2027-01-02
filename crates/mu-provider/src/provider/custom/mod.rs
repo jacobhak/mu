@@ -42,9 +42,10 @@ pub use mu_base::custom::{
 
 /// The `compat` keys a definition may set (`CompletionsCompat`'s camelCase names, less the
 /// request-extra maps, which are the model's own `extra_body*` tables).
-const COMPAT_KEYS: [&str; 10] = [
+const COMPAT_KEYS: [&str; 11] = [
     "maxTokensField",
     "reasoningContentField",
+    "replayReasoningContent",
     "requiresReasoningContentForToolCalls",
     "requiresReasoningContentForAllAssistantTurns",
     "requiresAssistantContentForToolCalls",
