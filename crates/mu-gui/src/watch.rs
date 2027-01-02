@@ -146,6 +146,7 @@ impl Follower {
             AgentEvent::Review { request, .. } => self.request(request.title, &mut notes),
             AgentEvent::WebSetup { .. } => self.request(String::new(), &mut notes),
             AgentEvent::Answered { .. } => {
+                self.bell.on_answered();
                 self.status.waiting_since = None;
                 self.status.waiting = None;
             }
@@ -658,10 +659,19 @@ mod tests {
             confirm: false,
             skippable: false,
         };
-        let notes = f.event(AgentEvent::Ask { questions: vec![question], reply });
+        let notes = f.event(AgentEvent::Ask { questions: vec![question.clone()], reply });
         assert_eq!(notes, [NotifyKind::Request], "a request notifies once");
         assert_eq!(f.status.waiting.as_deref(), Some("Which?"));
         assert!(f.status.waiting_since.is_some());
+        f.event(AgentEvent::Answered {
+            approval: false,
+            summary: "Which?".into(),
+            host: "devbox".into(),
+            answer: "A".into(),
+        });
+        let (reply, _rx) = tokio::sync::oneshot::channel();
+        let notes = f.event(AgentEvent::Ask { questions: vec![question], reply });
+        assert_eq!(notes, [NotifyKind::Request], "a request after the last was answered notifies again");
         f.event(AgentEvent::Error("boom\nmore".into()));
         assert_eq!(f.status.last_error.as_deref(), Some("boom"));
         let notes = f.event(AgentEvent::TurnEnd { aborted: false });

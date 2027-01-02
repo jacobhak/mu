@@ -397,6 +397,42 @@ fn launch_message_reply_approval_and_quit_leave_no_agent(cx: &mut TestAppContext
     assert!(started.ids().is_empty(), "started.json forgot the agent: {:?}", started.ids());
 }
 
+/// Two calls that ask, one after the other in one turn: the second notifies again once the first was answered.
+#[gpui::test]
+fn each_approval_in_a_turn_notifies_once_the_one_before_was_answered(cx: &mut TestAppContext) {
+    let model: Say = Arc::new(|body: &str| {
+        let results = body.matches("\"type\":\"tool_result\"").count();
+        if is_title_request(body) {
+            text_reply("A title")
+        } else if results < 2 {
+            tool_reply(&format!("t{results}"), "bash", &json!({"command": format!("echo call > made-{results}")}))
+        } else {
+            text_reply("both ran")
+        }
+    });
+    let env = Env::new("[permissions]\nmode = \"ask\"\n", model);
+    let mut app = App::launch(cx);
+    let view = app.session();
+    let notices = std::rc::Rc::new(std::cell::Cell::new(0));
+    let sink = notices.clone();
+    let _sub = app.vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, ev: &crate::session::SessionEvent, _| {
+            if let crate::session::SessionEvent::Notify { kind: mu_base::config::NotifyKind::Request, .. } = ev {
+                sink.set(sink.get() + 1);
+            }
+        })
+    });
+    send(&mut app, "run both");
+    for n in 0..2 {
+        app.wait_for("an approval", |app| app.vcx.read_entity(&view, |v, _| v.dock_name() == "approve"));
+        assert_eq!(notices.get(), n + 1, "approval {n} notifies");
+        app.press("y enter");
+        let made = env.work.path().join(format!("made-{n}"));
+        app.wait_for("the approved call to run", |_| made.exists());
+    }
+    wait_for_reply(&mut app, &view, "the reply after both calls", "both ran");
+}
+
 #[gpui::test]
 fn live_windows_and_palettes_share_one_watch_and_only_all_loads_ended_sessions(cx: &mut TestAppContext) {
     let env = Env::new("[gui]\nagent_list = \"live\"\n", model());

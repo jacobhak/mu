@@ -321,7 +321,7 @@ The app posts an OS notification for an event on a session you are not looking a
 
 | Switch | Default | Posts |
 |---|---|---|
-| `request` | on | a question, approval, plan review or web setup is waiting (text: what is asked) |
+| `request` | on | a question, approval, plan review or web setup is waiting and no earlier one still is (text: what is asked) |
 | `turn_end` | on | a turn you started ended (`Finished in 4m 12s`) |
 | `turn_failed` | off | a turn ended in a fatal error (`Failed: first line`) |
 | `job_done` | off | a background job or subagent finished |

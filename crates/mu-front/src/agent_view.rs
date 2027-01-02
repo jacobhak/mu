@@ -1687,10 +1687,12 @@ impl AgentView {
                 }
             }
             AgentEvent::PtyWaiting { id, waiting } => {
-                if let Some(p) = self.pty.as_mut().filter(|p| p.id == id) {
+                if let Some(p) = self.pty.as_mut().filter(|p| p.id == id && p.waiting != waiting) {
                     p.waiting = waiting;
                     if waiting {
                         self.ring_if_attention(&mut fx);
+                    } else {
+                        self.bell.on_answered();
                     }
                 }
             }
@@ -1711,8 +1713,10 @@ impl AgentView {
                 }
             }
             AgentEvent::ToolEnd { id, name, output } => {
-                if self.pty.as_ref().is_some_and(|p| p.id == id) {
-                    self.pty = None;
+                if let Some(p) = self.pty.take_if(|p| p.id == id)
+                    && p.waiting
+                {
+                    self.bell.on_answered();
                 }
                 self.streaming.remove(&id);
                 let open = self.open_calls.remove(&id).and_then(|b| self.index_of(b));
@@ -1811,6 +1815,7 @@ impl AgentView {
             }
             AgentEvent::Notice(s) => self.notice(&s),
             AgentEvent::Answered { approval, summary, host, answer } => {
+                self.bell.on_answered();
                 if self.block_window.is_some() {
                     self.finish_block();
                 }
@@ -3498,12 +3503,49 @@ mod tests {
         let fx = v.on_event(ask());
         assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Ask { .. }]));
         let fx = v.on_event(ask());
-        assert!(matches!(fx.as_slice(), [Effect::Ask { .. }]), "one ring per turn");
+        assert!(matches!(fx.as_slice(), [Effect::Ask { .. }]), "no ring while an earlier request waits");
 
         let mut v = view();
         v.on_event(AgentEvent::Woken { jobs: true, notify: false });
         let fx = v.on_event(ask());
         assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Ask { .. }]));
+    }
+
+    #[test]
+    fn each_secret_prompt_after_an_answer_rings_again() {
+        let secret = || {
+            let (tx, _rx) = oneshot::channel();
+            let request = mu_base::permissions::ApprovalRequest {
+                tool: "bash".into(),
+                call_id: "c".into(),
+                title: "bash: sudo true".into(),
+                reason: "Pass the password as PW for this run only".into(),
+                body: "sudo true".into(),
+                from: None,
+                grant: None,
+                models: Vec::new(),
+                secret: Some(Box::new(mu_base::permissions::SecretRequest {
+                    label: "password".into(),
+                    env: "PW".into(),
+                    cwd: "/work".into(),
+                    host: "devbox".into(),
+                })),
+            };
+            AgentEvent::Approve { request, reply: tx }
+        };
+        let answered = || AgentEvent::Answered {
+            approval: true,
+            summary: "bash: sudo true".into(),
+            host: "devbox".into(),
+            answer: "allow once".into(),
+        };
+        let mut v = view();
+        v.on_event(AgentEvent::TurnStart);
+        for _ in 0..2 {
+            let fx = v.on_event(secret());
+            assert!(matches!(fx.as_slice(), [Effect::Notify(NotifyKind::Request), Effect::Approve { .. }]));
+            v.on_event(answered());
+        }
     }
 
     #[test]
